@@ -1,5 +1,7 @@
 """Read-only MOLEG edition and article history. No caller credentials in output."""
 import re
+import requests
+from contextvars import ContextVar
 from datetime import datetime
 from fastapi import HTTPException
 
@@ -27,12 +29,36 @@ def _date(value, param=False):
     _require(False, "유효한 YYYYMMDD 날짜가 필요합니다.", 400 if param else 502)
 
 
+# Request-local policy, including the preliminary exact-name search. Never
+# replay an HTTP response, read timeout, parse failure or validation error.
+in_lookup = ContextVar("tax_history_lookup", default=False)
+
+
+class Unavailable(HTTPException):
+    def __init__(self):
+        super().__init__(504, "법제처 연결 시간 초과. 연혁은 미확인 상태입니다.")
+
+
+def history_get(url, params):
+    for attempt in range(2):
+        try:
+            return requests.get(url, params=params, timeout=(5, 30))
+        except requests.ConnectTimeout:
+            if attempt:
+                raise Unavailable() from None
+
+
 def _lookup(call, **kwargs):
+    token = in_lookup.set(True)
     try:
         return call(**kwargs)
+    except Unavailable:
+        raise
     except (HTTPException, ValueError, TypeError, KeyError):
         # Upstream diagnostics and detail URLs may include OC or API keys.
         raise HTTPException(502, "법제처 연혁 서비스 응답을 확인할 수 없습니다. 자료 부재로 판단하지 마세요.") from None
+    finally:
+        in_lookup.reset(token)
 
 
 def _identify(name, search):

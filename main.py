@@ -3511,7 +3511,10 @@ def call_law_api(url: str, params: dict[str, Any]) -> requests.Response:
     }
 
     try:
-        res = requests.get(url, params=clean_params, timeout=30)
+        if tax_history.in_lookup.get():
+            res = tax_history.history_get(url, clean_params)
+        else:
+            res = requests.get(url, params=clean_params, timeout=30)
         res.raise_for_status()
         return res
     except requests.RequestException as e:

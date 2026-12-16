@@ -139,3 +139,39 @@ def test_mcp_dispatch(app):
         result = r.json()["result"]
         assert result["isError"] is False and "never-return" not in str(result)
         assert result["structuredContent"]["normalized"]["total_count"] == 2
+
+
+
+def test_connection_timeout_one_retry_only(monkeypatch):
+    import tax_history
+    calls = []
+    response = main.requests.Response()
+    response.status_code = 200
+    def flaky(url, **kw):
+        calls.append(kw["timeout"])
+        if len(calls) == 1:
+            raise main.requests.ConnectTimeout()
+        return response
+    monkeypatch.setattr(main.requests, "get", flaky)
+    assert tax_history._lookup(main.call_law_api, url="https://example.invalid/", params={}) is response
+    assert calls == [(5, 30)] * 2 and not tax_history.in_lookup.get()
+    assert main.call_law_api("https://example.invalid/", {}) is response
+    assert calls[-1] == 30
+
+
+@pytest.mark.parametrize("exception,count,status", [
+    (main.requests.ConnectTimeout, 2, 504),
+    (main.requests.ReadTimeout, 1, 502),
+    (main.requests.HTTPError, 1, 502),
+])
+def test_unavailable_is_not_empty(monkeypatch, exception, count, status):
+    import tax_history
+    calls = []
+    def unavailable(url, **kw):
+        calls.append(kw["timeout"])
+        raise exception("OC=private-sample")
+    monkeypatch.setattr(main.requests, "get", unavailable)
+    with pytest.raises(main.HTTPException) as err:
+        tax_history._lookup(main.call_law_api, url="https://example.invalid/", params={})
+    assert err.value.status_code == status and "private-sample" not in err.value.detail
+    assert len(calls) == count and not tax_history.in_lookup.get()
