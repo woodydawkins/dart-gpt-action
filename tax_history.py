@@ -1,5 +1,6 @@
 """Read-only MOLEG edition and article history. No caller credentials in output."""
 import re
+import xml.etree.ElementTree as ET
 import requests
 from contextvars import ContextVar
 from datetime import datetime
@@ -158,6 +159,45 @@ def editions(api, name, display, page, sort, response_type):
     return _reply(name, ident, items, total, page, display, sort, scope="현행·연혁")
 
 
+def _article_page(data, name, ident):
+    """The LawService parent identifies the law. Each law node is ONE event.
+    Its sibling sections are metadata and article details, not separate rows.
+    XML keeps leading zeros in IDs and article/branch numbers.
+    """
+    raw = data.get("text") if isinstance(data, dict) else None
+    _require(isinstance(raw, str) and not re.search(r"<!DOCTYPE|<!ENTITY", raw, re.I),
+             "조문 이력 XML 확인 필요")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        raise HTTPException(502, "조문 이력 XML을 해석할 수 없습니다.") from None
+    _require(root.tag == "LawService" and root.findtext("target") == ARTICLE, "조문 이력 응답 종류 확인 필요")
+    def field(node, key):
+        found = node.findall(key)
+        _require(len(found) == 1, "조문 변경 이력의 식별 필드 누락 또는 중복")
+        return (found[0].text or "").strip()
+    _require(field(root, "법령ID").zfill(6) == ident and field(root, "법령명한글") == name,
+             "조문 변경 이력의 법령 식별 정보 불일치")
+    total = _integer(field(root, "totalCnt"))
+    page = _integer(field(root, "page")) if root.find("page") is not None else None
+    rows = []
+    for node in root.findall("law"):
+        _require(len(node.findall("법령정보")) == len(node.findall("조문정보")) == 1, "이력 행의 법령·조문 쌍 확인 필요")
+        row = {"법령ID": ident, "법령명한글": name}
+        for section, keys in (("법령정보", ("법령일련번호", "공포일자", "공포번호", "시행일자")),
+                              ("조문정보", ("조문번호", "조문변경일"))):
+            block = node.find(section)
+            for k in keys:
+                row[k] = field(block, k)
+            for child in block:
+                if child.tag in ("법령ID", "법령명한글"):
+                    _require(field(block, child.tag) == row[child.tag], "이력 행 법령 불일치")
+                if child.tag in ("소관부처명", "제개정구분명", "법령구분명", "변경사유"):
+                    row[child.tag] = (child.text or "").strip()
+        rows.append(row)
+    return rows, total, page
+
+
 def articles(api, name, article_no, start, end, display, page, sort, response_type):
     start = _date(start, True) if start is not None else None
     end = _date(end, True) if end is not None else None
@@ -180,9 +220,9 @@ def articles(api, name, article_no, start, end, display, page, sort, response_ty
     rows, seen, total = [], set(), None
     # This service takes ID and JO, not an efYd range. Filter after pagination.
     for n in range(1, 21):
-        response = _lookup(api.call_law_service_target, target=ARTICLE, item_id=ident, response_type="JSON",
+        response = _lookup(api.call_law_service_target, target=ARTICLE, item_id=ident, response_type="XML",
                            extra_params={"JO": jo, "page": n, "display": 100})
-        raw, count, received = _collect(response.get("data"))
+        raw, count, received = _article_page(response.get("data"), name, ident)
         _require(received in (None, n) and (n == 1 or count == total), "조문 이력 페이지 변경")
         total = count
         if count is not None:

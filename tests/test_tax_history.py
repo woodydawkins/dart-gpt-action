@@ -31,8 +31,7 @@ def app(monkeypatch, http):
         assert set(params) == {"JO", "display", "page"}
         n = params["page"]
         rows = state["rows"]
-        return {"data": {"History": {"law": rows[(n-1)*100:n*100],
-                                    "totalCnt": state.get("total", len(rows)), "page": n}}}
+        return xml_response(rows[(n-1)*100:n*100], state.get("total", len(rows)), n)
 
     def search(**kw):
         state["called"].append(kw)
@@ -175,3 +174,48 @@ def test_unavailable_is_not_empty(monkeypatch, exception, count, status):
         tax_history._lookup(main.call_law_api, url="https://example.invalid/", params={})
     assert err.value.status_code == status and "private-sample" not in err.value.detail
     assert len(calls) == count and not tax_history.in_lookup.get()
+
+
+def xml_response(rows, total, page):
+    import xml.etree.ElementTree as ET
+    root = ET.Element("LawService")
+    for k, v in (("target", "lsJoHstInf"), ("법령ID", rows[0]["법령ID"] if rows else "001563"),
+                 ("법령명한글", rows[0]["법령명한글"] if rows else "법인세법"), ("totalCnt", total), ("page", page)):
+        ET.SubElement(root, k).text = str(v)
+    for r in rows:
+        item = ET.SubElement(root, "law")
+        a = ET.SubElement(item, "법령정보")
+        b = ET.SubElement(item, "조문정보")
+        for k, v in r.items():
+            if k not in ("법령ID", "법령명한글"):
+                ET.SubElement(b if k.startswith("조문") else a, k).text = v
+    return {"data": {"text": ET.tostring(root, encoding="unicode")}}
+
+
+def test_siblings_are_one_event(app):
+    result = get(app).json()
+    assert result["source_count"] == result["source_total"] == 2
+    assert result["normalized"]["items"][0]["조문번호"] == "005500"
+    assert app["called"][0]["response_type"] == "XML"
+
+
+def test_distinct_dates(app):
+    result = get(app, start_date="20260101").json()
+    assert result["normalized"]["total_count"] == 0 and result["date_field"] == "조문변경일"
+
+
+@pytest.mark.parametrize("bad", ["<bad>", "<LawService/>", "<!DOCTYPE foo><foo/>"])
+def test_bad_history_format(app, monkeypatch, bad):
+    monkeypatch.setattr(main, "call_law_service_target", lambda **kwargs: {"data": {"text": bad}})
+    assert get(app).status_code == 502
+
+
+@pytest.mark.parametrize("tag", ["법령정보", "조문정보", "조문변경일"])
+def test_broken_pair(app, monkeypatch, tag):
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(xml_response(app["rows"], 2, 1)["data"]["text"])
+    hit = root.find(".//" + tag)
+    hit.tag = "누락"
+    monkeypatch.setattr(main, "call_law_service_target", lambda **kwargs:
+                        {"data": {"text": ET.tostring(root, encoding="unicode")}})
+    assert get(app).status_code == 502
