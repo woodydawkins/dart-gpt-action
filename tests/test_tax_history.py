@@ -1,0 +1,141 @@
+"""Synthetic MOLEG responses. Never contact the external service in unit tests."""
+import copy
+from fastapi.testclient import TestClient
+import pytest
+import main
+
+
+def record(mst="100001", date="20251223", jo="005500"):
+    return {"법령ID": "001563", "법령명한글": "법인세법", "법령일련번호": mst, "공포번호": "21217",
+            "공포일자": date, "시행일자": "20260101", "조문번호": jo, "조문변경일": date,
+            "조문링크": "/example?OC=never-return", "현행연혁코드": "연혁"}
+
+
+@pytest.fixture(scope="module")
+def http():
+    with TestClient(main.app, base_url="http://localhost") as client:
+        yield client
+
+
+@pytest.fixture
+def app(monkeypatch, http):
+    state = {"ids": [{"law_id": "003608", "law_name": "법인세법 시행령"},
+                     {"law_id": "001563", "law_name": "법인세법"}],
+             "rows": [record(), record("100002", "20241022")], "called": []}
+    monkeypatch.setattr(main, "search_law_items", lambda **kw: state["ids"])
+
+    def service(**kw):
+        state["called"].append(kw)
+        params = kw["extra_params"]
+        assert kw["target"] == "lsJoHstInf" and kw["item_id"] == "001563"
+        assert set(params) == {"JO", "display", "page"}
+        n = params["page"]
+        rows = state["rows"]
+        return {"data": {"History": {"law": rows[(n-1)*100:n*100],
+                                    "totalCnt": state.get("total", len(rows)), "page": n}}}
+
+    def search(**kw):
+        state["called"].append(kw)
+        assert kw["target"] == "eflaw" and kw["extra_params"] == {"LID": "001563", "nw": "1,3"}
+        return {"data": {"LawSearch": {"law": state["rows"], "totalCnt": "2", "page": 1}}}
+
+    monkeypatch.setattr(main, "call_law_service_target", service)
+    monkeypatch.setattr(main, "call_law_search_target", search)
+    state["client"] = http
+    return state
+
+
+def get(app, endpoint="article-history", **params):
+    if endpoint == "article-history":
+        params.setdefault("article_no", "55")
+    return app["client"].get("/tax/laws/" + endpoint, params={"law_name": "법인세법", **params})
+
+
+def test_editions(app):
+    result = get(app, "history")
+    assert result.status_code == 200 and result.json()["normalized"]["total_count"] == 2
+    assert "never-return" not in result.text
+
+
+def test_changes(app):
+    result = get(app, start_date="20251223", end_date="20251223")
+    assert result.status_code == 200 and result.json()["jo"] == "005500"
+    assert result.json()["normalized"]["total_count"] == 1 and "never-return" not in result.text
+    assert app["called"][0]["extra_params"]["JO"] == "005500"
+
+
+@pytest.mark.parametrize("params", [{"start_date": "20250101"}, {"end_date": "20250101"}])
+def test_open_date_bound(app, params):
+    assert get(app, **params).json()["normalized"]["total_count"] == 1
+
+
+def test_branch(app):
+    app["rows"] = [record(jo="제55조의2")]
+    assert get(app, article_no="55-2").json()["jo"] == "005502"
+
+
+def test_article_required(app):
+    r = app["client"].get("/tax/laws/article-history", params={"law_name": "법인세법"})
+    assert r.json()["status"] == "NEED_ARTICLE" and not app["called"]
+
+
+@pytest.mark.parametrize("params", [
+    {"start_date": "20250229"}, {"end_date": "xyz"},
+    {"start_date": "20250101", "end_date": "20240101"}, {"article_no": "0"},
+    {"article_no": "55-0"}, {"article_no": "55-120"}, {"article_no": "10000"},
+    {"article_no": "55-"}, {"display": 101}, {"page": 0},
+])
+def test_bad_inputs(app, params):
+    assert get(app, **params).status_code in (400, 422) and not app["called"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("법령명한글", "법인세법 시행령"), ("법령ID", "003608"), ("법령일련번호", ""),
+    ("시행일자", "20250231"), ("조문번호", "005502"), ("조문변경일", "invalid"),
+])
+def test_mismatch(app, field, value):
+    app["rows"][0][field] = value
+    assert get(app).status_code == 502
+
+
+def test_different_ids(app):
+    app["ids"].append({"law_id": "004321", "law_name": "법인세법"})
+    assert get(app).status_code == 422 and not app["called"]
+
+
+def test_missing_page(app):
+    app["total"] = 5
+    assert get(app).status_code == 502
+
+
+def test_duplicate(app):
+    app["rows"].append(copy.deepcopy(app["rows"][0]))
+    assert get(app).status_code == 502
+
+
+def test_more_than_one_page(app):
+    app["rows"] = [record(str(100+i)) for i in range(101)]
+    result = get(app, display=10, page=11).json()
+    assert len(app["called"]) == 2 and len(result["normalized"]["items"]) == 1
+
+
+def test_no_matching_dates(app):
+    assert get(app, end_date="19991231").json()["normalized"]["items"] == []
+
+
+def test_upstream_error_is_not_a_zero(app, monkeypatch):
+    def fail(**kw):
+        raise main.HTTPException(502, "OC=never-return")
+    monkeypatch.setattr(main, "call_law_service_target", fail)
+    r = get(app)
+    assert r.status_code == 502 and "never-return" not in r.text
+
+
+def test_mcp_dispatch(app):
+    for name, args in [("searchTaxLawHistory", {}), ("searchTaxLawArticleHistory", {"article_no": "55"})]:
+        r = app["client"].post("/mcp", headers={"Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": name, "arguments": {"law_name": "법인세법", **args}}})
+        result = r.json()["result"]
+        assert result["isError"] is False and "never-return" not in str(result)
+        assert result["structuredContent"]["normalized"]["total_count"] == 2
