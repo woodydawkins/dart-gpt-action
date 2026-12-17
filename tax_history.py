@@ -62,6 +62,24 @@ def _lookup(call, **kwargs):
         in_lookup.reset(token)
 
 
+# Explicit source spellings only. Never use the broad user-input alias
+# normalizer to decide whether two official records are the same law.
+HISTORICAL_NAMES = {
+    "부가가치세법 시행령": ("003666", "부가가치세법시행령"),
+    "법인세법 시행령": ("003608", "법인세법시행령"),
+}
+
+
+def same_law(title, raw_id, name, ident):
+    value = str(raw_id or "")
+    if not re.fullmatch(r"[0-9]{1,6}", value) or value.zfill(6) != ident:
+        return False
+    pair = HISTORICAL_NAMES.get(name)
+    if pair is None:
+        return bool(name) and title == name
+    return ident == pair[0] and title in (name, pair[1])
+
+
 def _identify(name, search):
     _require(bool(name), "법령명을 지정해 주세요.", 400)
     rows = _lookup(search, query=name, target="law", search=1, display=100, page=1, sort="lasc")
@@ -69,7 +87,10 @@ def _identify(name, search):
     _require(len(exact) == 1, "동명·미확인 법령입니다. 정식 명칭과 법령 ID를 확인하세요.", 422)
     ident = exact.pop()
     _require(re.fullmatch(r"[0-9]{1,6}", ident) and int(ident), "법령 ID 확인 필요")
-    return ident.zfill(6)
+    ident = ident.zfill(6)
+    if name in HISTORICAL_NAMES:
+        _require(ident == HISTORICAL_NAMES[name][0], "정식 법령명과 확인된 ID가 일치하지 않습니다.")
+    return ident
 
 
 def _integer(value):
@@ -113,13 +134,15 @@ def _jo(value):
 
 def _record(raw, name, ident, jo=None):
     title = raw.get("법령명한글") or raw.get("법령명")
-    _require(title == name and str(raw.get("법령ID") or "").zfill(6) == ident,
+    _require(same_law(title, raw.get("법령ID"), name, ident),
              "연혁의 법령명 또는 ID가 일치하지 않습니다.")
     _require(re.fullmatch(r"[0-9]+", str(raw.get("법령일련번호") or "")), "연혁 판본 확인 필요")
     fields = ("법령ID", "법령일련번호", "현행연혁코드", "공포일자", "공포번호", "제개정구분명",
               "법령구분명", "소관부처명", "시행일자", "조문번호", "조문변경일", "변경사유")
     row = {k: raw[k] for k in fields if k in raw and isinstance(raw[k], (str, int))}
     row.update(법령명한글=name, 법령ID=ident)
+    if title != name:
+        row["원천법령명"] = title
     for k in ("시행일자", "공포일자"):
         row[k] = _date(row.get(k))
     if jo:
@@ -176,22 +199,25 @@ def _article_page(data, name, ident):
         found = node.findall(key)
         _require(len(found) == 1, "조문 변경 이력의 식별 필드 누락 또는 중복")
         return (found[0].text or "").strip()
-    _require(field(root, "법령ID").zfill(6) == ident and field(root, "법령명한글") == name,
+    source_name = field(root, "법령명한글")
+    _require(same_law(source_name, field(root, "법령ID"), name, ident),
              "조문 변경 이력의 법령 식별 정보 불일치")
     total = _integer(field(root, "totalCnt"))
     page = _integer(field(root, "page")) if root.find("page") is not None else None
     rows = []
     for node in root.findall("law"):
         _require(len(node.findall("법령정보")) == len(node.findall("조문정보")) == 1, "이력 행의 법령·조문 쌍 확인 필요")
-        row = {"법령ID": ident, "법령명한글": name}
+        row = {"법령ID": ident, "법령명한글": source_name}
         for section, keys in (("법령정보", ("법령일련번호", "공포일자", "공포번호", "시행일자")),
                               ("조문정보", ("조문번호", "조문변경일"))):
             block = node.find(section)
             for k in keys:
                 row[k] = field(block, k)
             for child in block:
-                if child.tag in ("법령ID", "법령명한글"):
-                    _require(field(block, child.tag) == row[child.tag], "이력 행 법령 불일치")
+                if child.tag == "법령ID":
+                    _require(field(block, child.tag) == ident, "이력 행 법령 불일치")
+                if child.tag == "법령명한글":
+                    _require(same_law(field(block, child.tag), ident, name, ident), "이력 행 법령 불일치")
                 if child.tag in ("소관부처명", "제개정구분명", "법령구분명", "변경사유"):
                     row[child.tag] = (child.text or "").strip()
         rows.append(row)

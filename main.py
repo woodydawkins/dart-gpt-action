@@ -4671,12 +4671,20 @@ def _select_dated_tax_law(name: str, as_of: str) -> dict[str, Any]:
     size = 100
     target = TAX_LAW_TARGETS["current_law_by_enforcement_date"]
     params = {"nw": "1,2,3", "efYd": f"19000101~{as_of}"}
+    # A quoted modern title may omit earlier spellings. Use the same verified
+    # ID and unquoted search as the editions endpoint for those statutes.
+    query = f'"{name}"'
+    ident = None
+    if name in tax_history.HISTORICAL_NAMES:
+        ident = tax_history._identify(name, search_law_items)
+        params["LID"] = ident
+        query = name
     candidates = {}
     total = None
     seen = set()
     for page in range(1, 21):
         result = call_law_search_target(
-            target=target, query=f'"{name}"', search=1, display=size,
+            target=target, query=query, search=1, display=size,
             page=page, sort="efdes", response_type="JSON", extra_params=params,
         )
         data = result.get("data")
@@ -4697,11 +4705,16 @@ def _select_dated_tax_law(name: str, as_of: str) -> dict[str, Any]:
             (str(item.get("mst")), str(item.get("law_id")), str(item.get("enforcement_date")))
             for item in items
         }
-        if seen.intersection(page_keys):
+        if len(page_keys) != len(items) or seen.intersection(page_keys):
             raise HTTPException(502, "법령 연혁 페이지에 중복된 결과가 있습니다.")
         seen.update(page_keys)
         for item in items:
-            if normalize_text(item.get("law_name")) != name:
+            if ident is not None:
+                if not tax_history.same_law(item.get("law_name"), item.get("law_id"), name, ident):
+                    raise HTTPException(502, "기준일 검색 결과의 법령명 또는 ID가 일치하지 않습니다.")
+                # Keep provider spelling in raw. Expose the verified name for selection.
+                item = dict(item, law_name=name, law_id=ident)
+            elif normalize_text(item.get("law_name")) != name:
                 continue
             effective = _law_date(item.get("enforcement_date"))
             promulgated = _law_date(item.get("promulgation_date"))
@@ -4756,8 +4769,13 @@ def _validate_dated_tax_article(detail, selected, jo, as_of):
     raw = selected["raw"]
     def number(value):
         return str(value or "").lstrip("0")
+    title = normalize_text(basic.get("법령명_한글"))
+    name = normalize_text(selected["law_name"])
+    title_ok = title == name
+    if name in tax_history.HISTORICAL_NAMES:
+        title_ok = tax_history.same_law(title, basic.get("법령ID"), name, selected["law_id"])
     if not (
-        normalize_text(basic.get("법령명_한글")) == normalize_text(selected["law_name"])
+        title_ok
         and number(basic.get("법령ID")) == number(selected["law_id"])
         and _law_date(basic.get("공포일자")) == selected["promulgation_date"]
         and number(basic.get("공포번호")) == number(raw.get("공포번호"))
