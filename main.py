@@ -1,4 +1,6 @@
 import os
+import sys
+import tax_history
 import io
 import zipfile
 import requests
@@ -3509,7 +3511,10 @@ def call_law_api(url: str, params: dict[str, Any]) -> requests.Response:
     }
 
     try:
-        res = requests.get(url, params=clean_params, timeout=30)
+        if tax_history.in_lookup.get():
+            res = tax_history.history_get(url, clean_params)
+        else:
+            res = requests.get(url, params=clean_params, timeout=30)
         res.raise_for_status()
         return res
     except requests.RequestException as e:
@@ -4121,9 +4126,9 @@ TAX_LAW_TARGETS = {
     # 법령 부가/이력/비교
     # 국가법령정보 OPEN API target은 서비스별로 다르므로, 운영 중 API 응답을 보고 조정할 수 있게
     # 아래 target명을 한 곳에서 관리합니다.
-    "law_history": "lsHst",
+    "law_history": tax_history.EDITION,
     "law_article_history_by_date": "lsJoHst",
-    "law_article_history_by_article": "lsJoHst",
+    "law_article_history_by_article": tax_history.ARTICLE,
     "old_and_new": "oldAndNew",
     "three_way_compare": "threeWay",
 
@@ -4666,12 +4671,20 @@ def _select_dated_tax_law(name: str, as_of: str) -> dict[str, Any]:
     size = 100
     target = TAX_LAW_TARGETS["current_law_by_enforcement_date"]
     params = {"nw": "1,2,3", "efYd": f"19000101~{as_of}"}
+    # A quoted modern title may omit earlier spellings. Use the same verified
+    # ID and unquoted search as the editions endpoint for those statutes.
+    query = f'"{name}"'
+    ident = None
+    if name in tax_history.HISTORICAL_NAMES:
+        ident = tax_history._identify(name, search_law_items)
+        params["LID"] = ident
+        query = name
     candidates = {}
     total = None
     seen = set()
     for page in range(1, 21):
         result = call_law_search_target(
-            target=target, query=f'"{name}"', search=1, display=size,
+            target=target, query=query, search=1, display=size,
             page=page, sort="efdes", response_type="JSON", extra_params=params,
         )
         data = result.get("data")
@@ -4692,11 +4705,16 @@ def _select_dated_tax_law(name: str, as_of: str) -> dict[str, Any]:
             (str(item.get("mst")), str(item.get("law_id")), str(item.get("enforcement_date")))
             for item in items
         }
-        if seen.intersection(page_keys):
+        if len(page_keys) != len(items) or seen.intersection(page_keys):
             raise HTTPException(502, "법령 연혁 페이지에 중복된 결과가 있습니다.")
         seen.update(page_keys)
         for item in items:
-            if normalize_text(item.get("law_name")) != name:
+            if ident is not None:
+                if not tax_history.same_law(item.get("law_name"), item.get("law_id"), name, ident):
+                    raise HTTPException(502, "기준일 검색 결과의 법령명 또는 ID가 일치하지 않습니다.")
+                # Keep provider spelling in raw. Expose the verified name for selection.
+                item = dict(item, law_name=name, law_id=ident)
+            elif normalize_text(item.get("law_name")) != name:
                 continue
             effective = _law_date(item.get("enforcement_date"))
             promulgated = _law_date(item.get("promulgation_date"))
@@ -4751,8 +4769,13 @@ def _validate_dated_tax_article(detail, selected, jo, as_of):
     raw = selected["raw"]
     def number(value):
         return str(value or "").lstrip("0")
+    title = normalize_text(basic.get("법령명_한글"))
+    name = normalize_text(selected["law_name"])
+    title_ok = title == name
+    if name in tax_history.HISTORICAL_NAMES:
+        title_ok = tax_history.same_law(title, basic.get("법령ID"), name, selected["law_id"])
     if not (
-        normalize_text(basic.get("법령명_한글")) == normalize_text(selected["law_name"])
+        title_ok
         and number(basic.get("법령ID")) == number(selected["law_id"])
         and _law_date(basic.get("공포일자")) == selected["promulgation_date"]
         and number(basic.get("공포번호")) == number(raw.get("공포번호"))
@@ -4921,14 +4944,15 @@ def search_tax_law_history(
     page: int = Query(1, ge=1, description="페이지 번호"),
     sort: str = Query("ddes", description="정렬옵션"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML"),
-    target: Optional[str] = Query(None, description="필요 시 API target 직접 지정. 기본값은 lsHst")
+    target: Optional[str] = Query(None, description="필요 시 API target 직접 지정. 기본값은 eflaw")
 ):
     """
-    세법 연혁 목록 조회용 endpoint.
-    target명은 서비스 운영 중 법제처 응답에 맞춰 TAX_LAW_TARGETS['law_history']에서 조정할 수 있습니다.
+    법령 ID를 확인하여 현행 및 과거 판본을 조회합니다.
     """
     resolved_law_name = resolve_tax_law_name(law_name)
-    target_value = target or TAX_LAW_TARGETS["law_history"]
+    if target in (None, "", "lsHst", tax_history.EDITION):
+        return tax_history.editions(sys.modules[__name__], resolved_law_name, display, page, sort, response_type)
+    target_value = target
 
     return call_law_search_target(
         target=target_value,
@@ -4951,14 +4975,16 @@ def search_tax_law_article_history(
     page: int = Query(1, ge=1, description="페이지 번호"),
     sort: str = Query("ddes", description="정렬옵션"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML"),
-    target: Optional[str] = Query(None, description="필요 시 API target 직접 지정. 기본값은 lsJoHst")
+    target: Optional[str] = Query(None, description="필요 시 API target 직접 지정. 기본값은 lsJoHstInf")
 ):
     """
-    조문 개정이력 조회용 endpoint.
-    법제처 조문 개정이력 계열 API의 target/필드명이 환경별로 다를 수 있어 target 직접 지정 옵션을 둡니다.
+    조문별 변경 이력을 조회합니다. 시작일과 종료일은 조문변경일 기준이며 양 끝을 포함합니다.
     """
     resolved_law_name = resolve_tax_law_name(law_name)
-    target_value = target or TAX_LAW_TARGETS["law_article_history_by_article"]
+    if target in (None, "", "lsJoHst", tax_history.ARTICLE):
+        return tax_history.articles(sys.modules[__name__], resolved_law_name, article_no, start_date, end_date,
+                                    display, page, sort, response_type)
+    target_value = target
 
     extra_params = {}
     if article_no:
