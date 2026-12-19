@@ -74,6 +74,24 @@ def related(api, name, ident, mst, display, page, fmt, target):
     return out
 
 
+def _exact_term_id(api, query):
+    """Some multi-word terms are indexed by name but absent from the detail lookup."""
+    search = api.call_law_search_target(target="lstrm", query=query, search=None, display=100,
+                                        page=1, sort="lasc", response_type="JSON")
+    result = search.get("normalized") or {}
+    rows = result.get("items") or []
+    if (not isinstance(rows, list) or str(result.get("total_count")) != str(len(rows))
+            or str(result.get("page")) != "1"):
+        return None
+    exact = [row for row in rows if row.get("title") == query]
+    if len(exact) != 1:
+        return None
+    raw = exact[0].get("raw") or {}
+    if raw.get("법령용어명") != query:
+        return None
+    return str(raw.get("법령용어ID") or "").strip()
+
+
 def term(api, ident, query, fmt, target="lstrm"):
     """lsTrmInfoGuide uses the term text. Preserve the ID route via its official dictionary page."""
     query = (query or "").strip()
@@ -106,6 +124,13 @@ def term(api, ident, query, fmt, target="lstrm"):
                                       extra_params={"query": query})
     data = out["data"]
     if not data or (isinstance(data, dict) and ("Law" in data or data.get("text") == "")):
+        if fmt.upper() == "JSON" and not ident:
+            resolved = _exact_term_id(api, query)
+            if resolved:
+                # ID + JSON terminates at the checked public dictionary page above.
+                found = term(api, resolved, query, fmt)
+                found["detail"]["lookup_method"] = "exact_term_search"
+                return found
         raise HTTPException(404, "일치하는 용어 본문이 없습니다. 목록에서 사전 구분과 일련번호를 확인하세요.")
     return {"selected_item": {"title": query}, "detail": out}
 

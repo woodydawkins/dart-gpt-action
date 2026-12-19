@@ -181,3 +181,34 @@ def test_three_way_exact_article(http, monkeypatch, article, branch):
 def test_bad_comparison(payload):
     with pytest.raises(HTTPException):
         runtime.comparison_detail({"data":payload},1,None,"1")
+
+
+@pytest.mark.parametrize("endpoint", ["law", "tax"])
+def test_exact_phrase_resolves_dictionary_id(http, monkeypatch, endpoint):
+    title = "대통령령으로 정하는 부가가치세 신고"
+    def search(**kw):
+        assert kw["query"] == title and kw["target"] == "lstrm"
+        return {"normalized":main.normalize_generic_legal_search_response({
+            "LsTrmSearch":{"totalCnt":"1","page":"1","lstrm":{
+                "법령용어명":title,"id":"1","법령용어ID":"5582386"}}})}
+    def fetch(url, **kwargs):
+        assert "trmSeqs=5582386&mobile=" in url
+        doc = ('<input id="dicClsCd" value="011402"><h3 class="h_dic">법령정의사전</h3>'
+               f'<dl class="dic"><input id="lsTrmTitle" value="{title}"><dd>신고의 정의</dd></dl>')
+        return SimpleNamespace(content=doc.encode(),status_code=200)
+    monkeypatch.setattr(main, "call_law_service_target", lambda **kw: {"data":{"Law":"일치하는 용어 없음"}})
+    monkeypatch.setattr(main, "call_law_search_target", search)
+    monkeypatch.setattr(runtime.requests,"get",fetch)
+    out = http.get(f"/{endpoint}/terms/detail", params={"query":title}).json()
+    assert out["detail"]["lookup_method"] == "exact_term_search"
+    assert out["detail"]["data"]["entries"][0]["term"] == title
+    assert out["selected_item"]["id"] == "5582386"
+
+
+@pytest.mark.parametrize("number,repeat,title,ident", [(2,1,"용어","4"),(2,2,"용어","4"),
+                                                       (1,1,"유사용어","4"),(1,1,"용어","")])
+def test_never_pick_an_approximate_or_incomplete_result(number, repeat, title, ident):
+    row = {"id":"1","title":title, "raw":{"법령용어명":title, "법령용어ID":ident}}
+    api = SimpleNamespace(call_law_search_target=lambda **kw: {
+        "normalized":{"page":"1","total_count":number,"items":[row]*repeat}})
+    assert not runtime._exact_term_id(api,"용어")
