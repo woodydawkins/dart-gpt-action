@@ -6,6 +6,8 @@ from contextvars import ContextVar
 from datetime import datetime
 from fastapi import HTTPException
 
+import upstream
+
 # https://open.law.go.kr/LSO/openApi/guideResult.do?htmlName=lsEfYdListGuide
 # https://open.law.go.kr/LSO/openApi/guideResult.do?htmlName=lsJoChgListGuide
 EDITION = "eflaw"
@@ -41,12 +43,10 @@ class Unavailable(HTTPException):
 
 
 def history_get(url, params):
-    for attempt in range(2):
-        try:
-            return requests.get(url, params=params, timeout=(5, 30))
-        except requests.ConnectTimeout:
-            if attempt:
-                raise Unavailable() from None
+    try:
+        return upstream.get("law", url, params=params, timeout=(5, 30), history=True)
+    except requests.ConnectTimeout:
+        raise Unavailable() from None
 
 
 def _lookup(call, **kwargs):

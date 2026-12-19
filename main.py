@@ -1,5 +1,7 @@
 import os
 import sys
+import api_monitor
+import upstream
 import tax_history
 import lookup_checks
 import lookup_runtime
@@ -504,12 +506,12 @@ def call_reb_api(api_url: str, params: dict[str, Any], response_type: Optional[s
     clean_params.setdefault("Type", response_type_value)
 
     try:
-        res = requests.get(api_url, params=clean_params, timeout=30)
+        res = upstream.get("reb", api_url, params=clean_params, timeout=30)
         res.raise_for_status()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"한국부동산원 R-ONE API 요청 실패: {str(e)}"
+            detail=f"한국부동산원 R-ONE API 요청 실패: {upstream.reason(e)}"
         )
 
     return {
@@ -778,12 +780,12 @@ def call_bok_api(
     )
 
     try:
-        res = requests.get(url, timeout=30)
+        res = upstream.get("bok", url, timeout=30)
         res.raise_for_status()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"한국은행 ECOS API 요청 실패: {str(e)}"
+            detail=f"한국은행 ECOS API 요청 실패: {upstream.reason(e)}"
         )
 
     return {
@@ -1192,7 +1194,7 @@ def parse_fsc_response(res: requests.Response) -> dict[str, Any]:
     except ET.ParseError:
         raise HTTPException(
             status_code=502,
-            detail=f"FSC API 응답이 JSON/XML이 아닙니다. 응답 앞부분: {res.text[:500]}"
+            detail="FSC API 응답이 JSON/XML이 아닙니다."
         )
 
 
@@ -1214,12 +1216,12 @@ def call_fsc_api(api_url: str, params: dict[str, Any]) -> dict[str, Any]:
         clean_params.setdefault(FSC_PARAM_RESULT_TYPE, FSC_RESULT_TYPE_VALUE)
 
     try:
-        res = requests.get(api_url, params=clean_params, timeout=30)
+        res = upstream.get("fsc", api_url, params=clean_params, timeout=30)
         res.raise_for_status()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"FSC API 요청 실패: {str(e)}"
+            detail=f"FSC API 요청 실패: {upstream.reason(e)}"
         )
 
     return parse_fsc_response(res)
@@ -1819,12 +1821,12 @@ def call_fsc_fin_api(api_url: str, params: dict[str, Any]) -> dict[str, Any]:
     clean_params.setdefault(FSC_FIN_PARAM_RESULT_TYPE, FSC_FIN_RESULT_TYPE_VALUE)
 
     try:
-        res = requests.get(api_url, params=clean_params, timeout=30)
+        res = upstream.get("fsc_fin", api_url, params=clean_params, timeout=30)
         res.raise_for_status()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"FSC 기업 재무정보 API 요청 실패: {str(e)}"
+            detail=f"FSC 기업 재무정보 API 요청 실패: {upstream.reason(e)}"
         )
 
     return parse_fsc_response(res)
@@ -1843,17 +1845,11 @@ def fsc_fin_income_statement_url_candidates(api_url: Optional[str] = None) -> li
         f"{FSC_FIN_BASE_SERVICE_URL}/getIncoStatInfo_V2",
     ]
 
-    # 공공데이터 문서에는 http 예시도 존재하므로 404 디버깅용 fallback 후보에 포함합니다.
-    http_base = FSC_FIN_BASE_SERVICE_URL.replace("https://", "http://")
-    candidates.extend([
-        f"{http_base}/getIncoStat_V2",
-        f"{http_base}/getIncoStat",
-    ])
-
+    # Never downgrade to a plaintext URL when forwarding a service key.
     unique: list[str] = []
     seen = set()
     for url in candidates:
-        if url and url not in seen:
+        if url and urlsplit(url).scheme == "https" and url not in seen:
             unique.append(url)
             seen.add(url)
     return unique
@@ -1882,14 +1878,19 @@ def call_fsc_fin_api_with_fallback(api_urls: list[str], params: dict[str, Any]) 
     last_error = None
 
     for candidate_url in api_urls:
+        if urlsplit(candidate_url).scheme != "https":
+            continue
         try:
-            res = requests.get(candidate_url, params=clean_params, timeout=30)
+            res = upstream.get("fsc_fin", candidate_url, params=clean_params, timeout=30,
+                               allow_redirects=False)
             attempts.append({
                 "url": candidate_url,
                 "status_code": res.status_code,
                 "content_type": res.headers.get("content-type"),
                 "ok": 200 <= res.status_code < 300,
             })
+            if 300 <= res.status_code < 400:
+                raise requests.HTTPError("Unexpected redirect", response=res)
             res.raise_for_status()
             data = parse_fsc_response(res)
             return data, {
@@ -1898,14 +1899,17 @@ def call_fsc_fin_api_with_fallback(api_urls: list[str], params: dict[str, Any]) 
                 "fallback_used": candidate_url != api_urls[0],
             }
         except requests.RequestException as e:
-            last_error = e
-            continue
+            last_error = upstream.reason(e)
+            # A route miss can use the next documented path. Do not fan out a
+            # service-wide failure, rate limit or invalid API key to every path.
+            if e.response is None or e.response.status_code != 404:
+                break
 
     raise HTTPException(
         status_code=502,
         detail={
-            "message": "FSC 기업 재무정보 API 요청 실패: 모든 URL 후보가 실패했습니다.",
-            "last_error": str(last_error),
+            "message": "FSC 기업 재무정보 API 요청 실패. 경로를 찾지 못한 경우에만 다른 URL을 확인합니다.",
+            "last_error": last_error,
             "attempts": attempts,
             "hint": (
                 "손익계산서조회는 공공데이터 문서상 getIncoStat_V2입니다. "
@@ -2815,7 +2819,7 @@ def nts_business_status(
     }
 
     try:
-        res = requests.post(
+        res = upstream.post_business(
             NTS_BUSINESS_STATUS_URL,
             params=params,
             json=payload,
@@ -2826,12 +2830,12 @@ def nts_business_status(
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"국세청 사업자등록 상태조회 API 요청 실패: {str(e)}"
+            detail=f"국세청 사업자등록 상태조회 API 요청 실패: {upstream.reason(e)}"
         )
     except ValueError:
         raise HTTPException(
             status_code=502,
-            detail=f"국세청 API 응답이 JSON이 아닙니다. 응답 앞부분: {res.text[:500]}"
+            detail="국세청 API 응답이 JSON이 아닙니다."
         )
 
     return {
@@ -2873,7 +2877,7 @@ def nts_business_validate(
     }
 
     try:
-        res = requests.post(
+        res = upstream.post_business(
             NTS_BUSINESS_VALIDATE_URL,
             params=params,
             json=payload,
@@ -2884,12 +2888,12 @@ def nts_business_validate(
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"국세청 사업자등록 진위확인 API 요청 실패: {str(e)}"
+            detail=f"국세청 사업자등록 진위확인 API 요청 실패: {upstream.reason(e)}"
         )
     except ValueError:
         raise HTTPException(
             status_code=502,
-            detail=f"국세청 API 응답이 JSON이 아닙니다. 응답 앞부분: {res.text[:500]}"
+            detail="국세청 API 응답이 JSON이 아닙니다."
         )
 
     return {
@@ -3060,12 +3064,12 @@ def call_nts_asset_value_api(
         clean_params["serviceKey"] = service_key
 
     try:
-        res = requests.get(api_url, params=clean_params, headers=headers, timeout=30)
+        res = upstream.get("nts_asset", api_url, params=clean_params, headers=headers, timeout=30)
         res.raise_for_status()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"국세청 상업용건물/오피스텔 기준시가 API 요청 실패: {str(e)}"
+            detail=f"국세청 상업용건물/오피스텔 기준시가 API 요청 실패: {upstream.reason(e)}"
         )
 
     try:
@@ -3515,10 +3519,10 @@ def call_law_api(url: str, params: dict[str, Any]) -> requests.Response:
     }
 
     try:
-        if tax_history.in_lookup.get():
+        if tax_history.in_lookup.get() or clean_params.get("target") in (tax_history.EDITION, tax_history.ARTICLE):
             res = tax_history.history_get(url, clean_params)
         else:
-            res = requests.get(url, params=clean_params, timeout=30)
+            res = upstream.get("law", url, params=clean_params, timeout=30)
         res.raise_for_status()
         return res
     except requests.RequestException as e:
@@ -5672,17 +5676,17 @@ def load_corp_codes():
     params = {"crtfc_key": DART_API_KEY}
 
     try:
-        res = requests.get(url, params=params, timeout=30)
+        res = upstream.get("dart", url, params=params, timeout=(4, 30))
     except requests.RequestException as e:
         raise HTTPException(
             status_code=500,
-            detail=f"DART corpCode.xml 요청 실패: {str(e)}"
+            detail=f"DART corpCode.xml 요청 실패: {upstream.reason(e)}"
         )
 
     if res.status_code != 200:
         raise HTTPException(
             status_code=500,
-            detail=f"DART API HTTP 오류: {res.status_code}, 응답: {res.text[:500]}"
+            detail=f"DART API HTTP 오류: {res.status_code}"
         )
 
     if not res.content.startswith(b"PK"):
@@ -5690,8 +5694,7 @@ def load_corp_codes():
             status_code=500,
             detail=(
                 "DART corpCode.xml 응답이 ZIP 파일이 아닙니다. "
-                "API 키 오류 또는 DART 오류 응답일 수 있습니다. "
-                f"응답 앞부분: {res.text[:500]}"
+                "API 키 오류 또는 DART 오류 응답일 수 있습니다."
             )
         )
 
@@ -5719,10 +5722,10 @@ def load_corp_codes():
 
         return companies
 
-    except Exception as e:
+    except Exception:
         raise HTTPException(
             status_code=500,
-            detail=f"corpCode.xml 파싱 실패: {str(e)}"
+            detail="corpCode.xml 파싱 실패"
         )
 
 
@@ -5853,17 +5856,18 @@ def get_disclosures(
     }
 
     try:
-        res = requests.get(url, params=params, timeout=30)
+        res = upstream.get("dart", url, params=params, timeout=30)
+        res.raise_for_status()
         data = res.json()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=500,
-            detail=f"DART 공시조회 요청 실패: {str(e)}"
+            detail=f"DART 공시조회 요청 실패: {upstream.reason(e)}"
         )
     except ValueError:
         raise HTTPException(
             status_code=500,
-            detail=f"DART 공시조회 응답이 JSON이 아닙니다. 응답 앞부분: {res.text[:500]}"
+            detail="DART 공시조회 응답이 JSON이 아닙니다."
         )
 
     disclosures = []
@@ -5925,17 +5929,18 @@ def get_financials(
     }
 
     try:
-        res = requests.get(url, params=params, timeout=30)
+        res = upstream.get("dart", url, params=params, timeout=30)
+        res.raise_for_status()
         data = res.json()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=500,
-            detail=f"DART 재무제표 요청 실패: {str(e)}"
+            detail=f"DART 재무제표 요청 실패: {upstream.reason(e)}"
         )
     except ValueError:
         raise HTTPException(
             status_code=500,
-            detail=f"DART 재무제표 응답이 JSON이 아닙니다. 응답 앞부분: {res.text[:500]}"
+            detail="DART 재무제표 응답이 JSON이 아닙니다."
         )
 
     accounts = []
@@ -6001,12 +6006,12 @@ def call_krx_api(api_url, params):
     }
 
     try:
-        res = requests.get(api_url, params=clean_params, headers=headers, timeout=30)
+        res = upstream.get("krx", api_url, params=clean_params, headers=headers, timeout=30)
         res.raise_for_status()
     except requests.RequestException as e:
         raise HTTPException(
             status_code=500,
-            detail=f"KRX API 요청 실패: {str(e)}"
+            detail=f"KRX API 요청 실패: {upstream.reason(e)}"
         )
 
     try:
@@ -6014,7 +6019,7 @@ def call_krx_api(api_url, params):
     except ValueError:
         raise HTTPException(
             status_code=500,
-            detail=f"KRX API 응답이 JSON이 아닙니다. 응답 앞부분: {res.text[:500]}"
+            detail="KRX API 응답이 JSON이 아닙니다."
         )
 
 
@@ -6527,6 +6532,8 @@ def krx_raw(
 
 
 # MCP shares the existing lookup implementation and server-side credentials.
-from mcp_bridge import install_mcp
+from mcp_bridge import TOOL_SPECS, install_mcp
+
+api_monitor.install(app, TOOL_SPECS)
 
 mcp_server = install_mcp(app)

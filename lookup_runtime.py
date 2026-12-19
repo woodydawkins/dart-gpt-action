@@ -5,6 +5,8 @@ import re
 from fastapi import HTTPException
 import requests
 
+import upstream
+
 from lookup_checks import read_term_page, related_rows, term_url
 
 
@@ -109,7 +111,7 @@ def term(api, ident, query, fmt, target="lstrm"):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         try:
-            res = requests.get(url, timeout=(4, 12), allow_redirects=False)
+            res = upstream.get("law_dictionary", url, timeout=(4, 12), allow_redirects=False)
             if res.status_code != 200 or len(res.content) > 2_000_000:
                 raise ValueError
             evidence = read_term_page(res.content.decode("utf-8"), ident, query)
