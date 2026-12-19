@@ -1531,14 +1531,15 @@
     "domain": "tax",
     "method": "GET",
     "path": "/tax/laws/three-way-compare",
-    "description": "Get three-way comparison for tax law Use for tax law three-way comparison.",
+    "description": "Compare statute, decree and rule. Prefer article_no for the desired article in a large statute. Check the returned edition and text before citing.",
     "query_parameters": [
       "law_name",
       "law_id",
       "mst",
       "response_type",
       "target",
-      "knd"
+      "knd",
+      "article_no"
     ],
     "body": false,
     "inputSchema": {
@@ -1576,7 +1577,12 @@
             1,
             2
           ],
-          "description": "1 for citations, 2 for delegated provisions (default)."
+          "description": "1 for citation text (default), 2 for delegated provision links, which may lack text.",
+          "default": 1
+        },
+        "article_no": {
+          "type": "string",
+          "description": "Main law article, e.g. 55 or 55-2. JSON only. Keeps linked decree and rule provisions."
         }
       },
       "required": [

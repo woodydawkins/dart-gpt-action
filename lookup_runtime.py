@@ -110,7 +110,10 @@ def term(api, ident, query, fmt, target="lstrm"):
     return {"selected_item": {"title": query}, "detail": out}
 
 
-def comparison(api, name, ident, mst, fmt, target, kind):
+def comparison(api, name, ident, mst, fmt, target, kind, jo=None):
+    if jo is not None and (fmt.upper() != "JSON" or target not in (None, "", "threeWay", "thdCmp")
+                           or not re.fullmatch(r"[0-9]{6}", jo) or not int(jo[:4])):
+        raise HTTPException(400, "유효한 본법 조문과 JSON 3단비교를 지정하세요.")
     # thdCmpInfoGuide. knd=1 citation or knd=2 delegation.
     selected = None
     if not ident and not mst:
@@ -130,7 +133,41 @@ def comparison(api, name, ident, mst, fmt, target, kind):
     data = out["data"]
     if not data or (isinstance(data, dict) and ("Law" in data or data.get("text") == "")):
         raise HTTPException(502, "3단비교 본문 미수신. 별도 법령·하위법령 확인 필요")
+    if target == "thdCmp" and fmt.upper() == "JSON":
+        out = comparison_detail(out, kind, jo, ident)
     return selected, out
+
+
+def comparison_detail(out, kind, jo, ident):
+    """Keep citation and delegation modes separate. Section headers share article codes."""
+    envelope, group = (("ThdCmpLawXService", "인용조문삼단비교") if kind == 1
+                       else ("LspttnThdCmpLawXService", "위임조문삼단비교"))
+    data = out["data"]
+    service = data.get(envelope) if isinstance(data, dict) else None
+    if not isinstance(service, dict):
+        raise HTTPException(502, "3단비교 응답 형식 미확인")
+    basic = service.get("기본정보") or {}
+    if ident and str(basic.get("법령ID")) != str(ident):
+        raise HTTPException(502, "3단비교 기준 법령ID 불일치")
+    block = service.get(group)
+    rows = block.get("법률조문") if isinstance(block, dict) else None
+    if isinstance(rows, dict):
+        rows = [rows]
+    if not isinstance(rows, list) or not rows or not all(isinstance(x, dict) for x in rows):
+        raise HTTPException(502, "3단비교 법률조문 미수신")
+    if jo is not None:
+        rows = [x for x in rows if str(x.get("조번호")).zfill(4) == jo[:4]
+                and str(x.get("조가지번호") or "00").zfill(2) == jo[4:]
+                and (kind == 2 or str(x.get("조제목") or "").strip())]
+        if not rows:
+            raise HTTPException(404, "요청한 조문과 가지번호의 대조 자료가 없습니다.")
+        if kind == 1 and len(rows) != 1:
+            raise HTTPException(409, "동일한 조문번호에 복수의 인용조문 후보가 있습니다.")
+        service = {**service, group: {**block, "법률조문": rows}}
+        out = {**out, "article_filter": jo, "data": {**data, envelope: service}}
+    if not any(str(x.get("조제목") or "").strip() and str(x.get("조내용") or "").strip() for x in rows):
+        return {**out, "detail_status": "REFERENCES_ONLY", "reason": "article_text_unavailable"}
+    return out
 
 
 def detail_flags(target, data, requested_id):

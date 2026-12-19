@@ -31,13 +31,17 @@ def test_compare(monkeypatch, http, kind):
     def lookup(**kwargs):
         assert kwargs["target"] == "thdCmp"
         assert kwargs["extra_params"] == {"MST": "280349", "knd": kind}
-        return {"data": {"기본정보": {"법령명": "법인세법"}}}
+        key, group = (("ThdCmpLawXService", "인용조문삼단비교") if kind == 1
+                      else ("LspttnThdCmpLawXService", "위임조문삼단비교"))
+        article = {"조번호": "0055", "조제목": "제55조" if kind == 1 else "", "조내용": "자료"}
+        return {"data": {key: {"기본정보": {"법령명": "법인세법"}, group: {"법률조문": article}}}}
     monkeypatch.setattr(main, "call_law_service_target", lookup)
     params = {"law_name": "법인세법", "mst": "280349"}
-    if kind != 2:
+    if kind != 1:
         params["knd"] = kind
     out = http.get("/tax/laws/three-way-compare", params=params)
     assert out.status_code == 200 and out.json()["three_way_compare"]["data"]
+    assert (out.json()["three_way_compare"].get("detail_status") == "REFERENCES_ONLY") == (kind == 2)
 
 
 def test_compare_empty(monkeypatch, http):
@@ -150,3 +154,30 @@ def test_conflicting_editions(monkeypatch, http):
 ])
 def test_content_contract(target, data, expected):
     assert runtime.detail_flags(target, data, "1").get("detail_status") == expected
+
+
+@pytest.mark.parametrize("article,branch", [("55","00"),("제55조의2","02"),("55-2","02"),("55-4",None)])
+def test_three_way_exact_article(http, monkeypatch, article, branch):
+    rows = [{"조번호":"0055","조가지번호":"00","조제목":"","조내용":"제2절 세액의 계산"},
+            {"조번호":"0055","조가지번호":"00","조제목":"세율","조내용":"본문","시행령조문목록":{"a":1}},
+            {"조번호":"0055","조가지번호":"02","조제목":"특례","조내용":"별문","시행령조문목록":{"b":2}}]
+    raw = {"data":{"ThdCmpLawXService":{"기본정보":{"법령ID":"001563"},
+                                      "인용조문삼단비교":{"법률조문":rows}}}}
+    monkeypatch.setattr(main,"call_law_service_target",lambda **kwargs:raw)
+    params = {"law_name":"법인세법", "law_id":"001563", "article_no":article}
+    out = http.get("/tax/laws/three-way-compare",params=params)
+    if branch is None:
+        assert out.status_code == 404
+    else:
+        detail = out.json()["three_way_compare"]
+        selected, = detail["data"]["ThdCmpLawXService"]["인용조문삼단비교"]["법률조문"]
+        assert selected["조가지번호"] == branch and selected["조제목"] and selected["시행령조문목록"]
+        assert detail["article_filter"] == "0055"+branch
+    assert len(rows) == 3
+
+
+@pytest.mark.parametrize("payload", [{}, {"ThdCmpLawXService":{}},
+    {"ThdCmpLawXService":{"기본정보":{"법령ID":"2"},"인용조문삼단비교":{"법률조문":[{}]}}}])
+def test_bad_comparison(payload):
+    with pytest.raises(HTTPException):
+        runtime.comparison_detail({"data":payload},1,None,"1")

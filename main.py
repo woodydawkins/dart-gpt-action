@@ -5081,11 +5081,13 @@ def get_tax_law_three_way_compare(
     mst: Optional[str] = Query(None, description="법령 마스터 번호"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML"),
     target: Optional[str] = Query(None, description="3단비교 기본값은 thdCmp"),
-    knd: int = Query(2, ge=1, le=2, description="1 인용조문, 2 위임조문")
+    knd: int = Query(1, ge=1, le=2, description="1 인용조문 본문, 2 위임조문 관계"),
+    article_no: Optional[str] = Query(None, description="JSON 본법 조문 필터. 예: 55, 55-2")
 ):
     resolved = resolve_tax_law_name(law_name)
+    jo = format_jo(article_no) if article_no is not None else None
     selected, detail = lookup_runtime.comparison(
-        sys.modules[__name__], resolved, law_id, mst, response_type, target, knd)
+        sys.modules[__name__], resolved, law_id, mst, response_type, target, knd, jo)
     return {"input_law_name": law_name, "resolved_law_name": resolved,
             "selected_law": selected, "three_way_compare": detail}
 
