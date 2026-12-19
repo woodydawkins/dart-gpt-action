@@ -1,6 +1,8 @@
 import os
 import sys
 import tax_history
+import lookup_checks
+import lookup_runtime
 import io
 import zipfile
 import requests
@@ -2333,16 +2335,18 @@ def build_fsc_financial_response(
         num_of_rows=effective_num_of_rows,
     )
 
-    if api_type == "INCOME_STATEMENT":
-        data, api_call_status = call_fsc_fin_api_with_fallback(
-            fsc_fin_income_statement_url_candidates(api_url),
-            params,
-        )
-    else:
-        data = call_fsc_fin_api(api_url, params)
-        api_call_status = {"selected_url": api_url, "attempts": [{"url": api_url, "status_code": 200, "ok": True}], "fallback_used": False}
+    def fetch(one_page):
+        if api_type == "INCOME_STATEMENT":
+            return call_fsc_fin_api_with_fallback(fsc_fin_income_statement_url_candidates(api_url), one_page)
+        return call_fsc_fin_api(api_url, one_page), {
+            "selected_url": api_url, "attempts": [{"url": api_url, "status_code": 200, "ok": True}],
+            "fallback_used": False,
+        }
 
-    items = extract_public_data_items(data)
+    data, api_call_status, items = lookup_runtime.collect_financials(
+        fetch, params, FSC_FIN_PARAM_PAGE_NO, get_public_data_result, extract_public_data_items,
+        page_no == 1 and bool(normalize_optional_year(business_year) or latest_only),
+    )
     normalized_items = [normalize_fsc_financial_item(item) for item in items]
     matched_items, excluded_items, matching_summary = filter_fsc_financials_by_identity(normalized_items, identity)
 
@@ -3520,7 +3524,7 @@ def call_law_api(url: str, params: dict[str, Any]) -> requests.Response:
     except requests.RequestException as e:
         raise HTTPException(
             status_code=502,
-            detail=f"국가법령정보 API 요청 실패: {str(e)}"
+            detail="국가법령정보 API 요청 실패"
         )
 
 
@@ -3535,7 +3539,7 @@ def parse_law_response(res: requests.Response, response_type: str):
         except ValueError:
             raise HTTPException(
                 status_code=502,
-                detail=f"국가법령정보 API 응답이 JSON이 아닙니다. 응답 앞부분: {res.text[:500]}"
+                detail="국가법령정보 API 응답이 JSON이 아닙니다."
             )
 
     return {
@@ -4130,7 +4134,7 @@ TAX_LAW_TARGETS = {
     "law_article_history_by_date": "lsJoHst",
     "law_article_history_by_article": tax_history.ARTICLE,
     "old_and_new": "oldAndNew",
-    "three_way_compare": "threeWay",
+    "three_way_compare": "thdCmp",
 
     # 판례/심판례/해석/행정규칙/별표
     "case": "prec",
@@ -4144,7 +4148,7 @@ TAX_LAW_TARGETS = {
 
     # 법령지식베이스
     "law_term": "lstrm",
-    "related_law": "relatedLs",
+    "related_law": "lsRlt",
 }
 
 
@@ -4250,7 +4254,7 @@ def normalize_generic_legal_search_response(data: Any) -> dict[str, Any]:
         "LawSearch", "lawSearch",
         "PrecSearch", "precSearch",
         "DeccSearch", "deccSearch",
-        "ExpcSearch", "expcSearch",
+        "ExpcSearch", "expcSearch", "Expc", "CgmExpc", "Decc", "licBylSearch", "thdCmpLawSearch",
         "DetcSearch", "detcSearch",
         "AdmRulSearch", "admrulSearch",
         "LicBylSearch", "licbylSearch",
@@ -4267,7 +4271,7 @@ def normalize_generic_legal_search_response(data: Any) -> dict[str, Any]:
     items = find_first_list(
         root,
         preferred_keys=[
-            "prec", "decc", "expc", "detc", "admrul", "licbyl", "lstrm",
+            "prec", "decc", "expc", "cgmExpc", "thdCmp", "detc", "admrul", "licbyl", "lstrm",
             "law", "item", "items", "list", "data", "result", "results"
         ],
     )
@@ -4282,7 +4286,7 @@ def normalize_generic_legal_search_response(data: Any) -> dict[str, Any]:
                 item,
                 "판례일련번호", "판례정보일련번호",
                 "특별행정심판재결례일련번호", "행정심판재결례일련번호",
-                "법령해석일련번호", "헌재결정례일련번호",
+                "법령해석례일련번호", "법령해석일련번호", "헌재결정례일련번호", "삼단비교일련번호",
                 "행정규칙일련번호", "행정규칙ID",
                 "별표일련번호", "관련법령일련번호",
                 "법령용어ID", "용어ID",
@@ -4304,7 +4308,7 @@ def normalize_generic_legal_search_response(data: Any) -> dict[str, Any]:
             ),
             "court_or_authority": pick_first(
                 item,
-                "법원명", "처분청", "재결청", "질의기관명", "해석기관명", "회신기관명",
+                "법원명", "재결청", "처분청", "해석기관명", "회신기관명", "질의기관명",
                 "소관부처명", "데이터출처명", "authority"
             ),
             "category": pick_first(
@@ -4425,6 +4429,7 @@ def call_law_service_target(
 
     return {
         "target": target,
+        **lookup_runtime.detail_flags(target, data, item_id),
         "id": item_id,
         "lm": lm,
         "response_type": response_type_upper,
@@ -4732,7 +4737,14 @@ def _select_dated_tax_law(name: str, as_of: str) -> dict[str, Any]:
     latest = max(key[:2] for key in candidates)
     matching = [item for key, item in candidates.items() if key[:2] == latest]
     if len(matching) != 1:
-        raise HTTPException(502, "같은 시행일·공포일의 복수 시행본을 구별할 수 없습니다.")
+        raise HTTPException(502, {
+            "error_code": "AMBIGUOUS_EDITION", "status": "HOLD",
+            "message": "같은 시행일·공포일의 복수 시행본입니다. 부칙과 적용례를 확인하세요.",
+            "candidates": [
+                {**{key: item.get(key) for key in ("law_id", "mst", "enforcement_date", "promulgation_date")},
+                 "promulgation_no": item["raw"]["공포번호"]} for item in matching
+            ],
+        })
     selected = matching[0]
     if selected.get("revision_type") in ("폐지", "타법폐지"):
         raise HTTPException(404, f"{name}은 기준일에 폐지된 법령입니다.")
@@ -4908,7 +4920,15 @@ def get_tax_law_effective_article(
         raise HTTPException(400, "response_type은 JSON, XML, HTML 중 하나여야 합니다.")
     resolved_law_name = normalize_text(resolve_tax_law_name(law_name))
     jo = format_jo(article_no)
-    selected_law = _select_dated_tax_law(resolved_law_name, effective_date)
+    try:
+        selected_law = _select_dated_tax_law(resolved_law_name, effective_date)
+    except HTTPException as error:
+        if isinstance(error.detail, dict) and error.detail.get("error_code") == "AMBIGUOUS_EDITION":
+            # An unresolved selection is a domain result. Never guess a version.
+            return {**error.detail, "resolved_law_name": resolved_law_name,
+                    "article_no": article_no, "effective_date": effective_date,
+                    "selected_law": None, "detail": None}
+        raise
     detail = call_law_service_target(
         target="eflaw",
         response_type="JSON",
@@ -5060,40 +5080,14 @@ def get_tax_law_three_way_compare(
     law_id: Optional[str] = Query(None, description="법령ID. 없으면 법령명으로 검색 후 best law 사용"),
     mst: Optional[str] = Query(None, description="법령 마스터 번호"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML"),
-    target: Optional[str] = Query(None, description="필요 시 API target 직접 지정. 기본값은 threeWay")
+    target: Optional[str] = Query(None, description="3단비교 기본값은 thdCmp"),
+    knd: int = Query(2, ge=1, le=2, description="1 인용조문, 2 위임조문")
 ):
-    """
-    세법 3단 비교 본문 조회.
-    target명은 서비스 운영 중 법제처 응답에 맞춰 TAX_LAW_TARGETS['three_way_compare']에서 조정할 수 있습니다.
-    """
-    resolved_law_name = resolve_tax_law_name(law_name)
-    selected_law = None
-
-    if not law_id and not mst:
-        laws = search_law_items(query=resolved_law_name, search=1, display=10, page=1, sort="lasc", target="law")
-        selected_law = find_first_law(laws, resolved_law_name)
-        if selected_law:
-            law_id = selected_law.get("law_id")
-            mst = selected_law.get("mst")
-
-    extra_params = {}
-    if law_id:
-        extra_params["ID"] = law_id
-    if mst:
-        extra_params["MST"] = mst
-    if resolved_law_name:
-        extra_params["LM"] = resolved_law_name
-
-    return {
-        "input_law_name": law_name,
-        "resolved_law_name": resolved_law_name,
-        "selected_law": selected_law,
-        "three_way_compare": call_law_service_target(
-            target=target or TAX_LAW_TARGETS["three_way_compare"],
-            response_type=response_type,
-            extra_params=extra_params,
-        ),
-    }
+    resolved = resolve_tax_law_name(law_name)
+    selected, detail = lookup_runtime.comparison(
+        sys.modules[__name__], resolved, law_id, mst, response_type, target, knd)
+    return {"input_law_name": law_name, "resolved_law_name": resolved,
+            "selected_law": selected, "three_way_compare": detail}
 
 
 # =========================================================
@@ -5584,35 +5578,7 @@ def get_law_term_detail(
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML"),
     target: Optional[str] = Query(None, description="필요 시 target 직접 지정. 기본값은 lstrm")
 ):
-    selected = None
-    selected_id = normalize_text(term_id or id)
-    target_value = target or TAX_LAW_TARGETS["law_term"]
-
-    if not selected_id and query:
-        search_result = call_law_search_target(
-            target=target_value,
-            query=query,
-            search=None,
-            display=5,
-            page=1,
-            sort="lasc",
-            response_type="JSON",
-        )
-        selected = find_first_generic_item(search_result.get("normalized"), query)
-        if selected:
-            selected_id = normalize_text(selected.get("id"))
-
-    if not selected_id:
-        raise HTTPException(status_code=400, detail="term_id/id 또는 query 중 하나가 필요합니다.")
-
-    return {
-        "selected_item": selected,
-        "detail": call_law_service_target(
-            target=target_value,
-            item_id=selected_id,
-            response_type=response_type,
-        ),
-    }
+    return lookup_runtime.term(sys.modules[__name__], term_id or id, query, response_type, target or "lstrm")
 
 
 @app.get("/tax/terms/search")
@@ -5641,34 +5607,7 @@ def get_tax_term_detail(
     query: Optional[str] = Query(None, description="ID를 모를 때 용어명으로 먼저 검색"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML")
 ):
-    selected = None
-    selected_id = normalize_text(term_id or id)
-
-    if not selected_id and query:
-        search_result = call_law_search_target(
-            target=TAX_LAW_TARGETS["law_term"],
-            query=query,
-            search=None,
-            display=5,
-            page=1,
-            sort="lasc",
-            response_type="JSON",
-        )
-        selected = find_first_generic_item(search_result.get("normalized"), query)
-        if selected:
-            selected_id = normalize_text(selected.get("id"))
-
-    if not selected_id:
-        raise HTTPException(status_code=400, detail="term_id/id 또는 query 중 하나가 필요합니다.")
-
-    return {
-        "selected_item": selected,
-        "detail": call_law_service_target(
-            target=TAX_LAW_TARGETS["law_term"],
-            item_id=selected_id,
-            response_type=response_type,
-        ),
-    }
+    return lookup_runtime.term(sys.modules[__name__], term_id or id, query, response_type)
 
 
 @app.get("/law/related-laws/search")
@@ -5680,32 +5619,10 @@ def search_related_laws(
     display: int = Query(10, ge=1, le=100, description="검색 결과 수"),
     page: int = Query(1, ge=1, description="페이지 번호"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML"),
-    target: Optional[str] = Query(None, description="필요 시 target 직접 지정. 기본값은 relatedLs")
+    target: Optional[str] = Query(None, description="관련법령 기본값은 lsRlt")
 ):
-    """
-    법령 간 관련법령 조회.
-    법령정보 지식베이스의 관련법령 API target명은 운영 중 응답에 맞춰 TAX_LAW_TARGETS['related_law']에서 조정 가능합니다.
-    """
-    resolved_name = resolve_tax_law_name(law_name) if law_name else (query or "")
-
-    extra_params = {}
-    if law_id:
-        extra_params["ID"] = law_id
-    if mst:
-        extra_params["MST"] = mst
-    if resolved_name:
-        extra_params["query"] = resolved_name
-
-    return call_law_search_target(
-        target=target or TAX_LAW_TARGETS["related_law"],
-        query=resolved_name,
-        search=None,
-        display=display,
-        page=page,
-        sort=None,
-        response_type=response_type,
-        extra_params=extra_params,
-    )
+    name = resolve_tax_law_name(law_name) if law_name else (query or "")
+    return lookup_runtime.related(sys.modules[__name__], name, law_id, mst, display, page, response_type, target)
 
 
 @app.get("/tax/related-laws/search")
@@ -5717,26 +5634,8 @@ def search_tax_related_laws(
     page: int = Query(1, ge=1, description="페이지 번호"),
     response_type: str = Query("JSON", description="응답 형식: JSON, XML, HTML")
 ):
-    resolved_name = resolve_tax_law_name(law_name)
-    extra_params = {}
-    if law_id:
-        extra_params["ID"] = law_id
-    if mst:
-        extra_params["MST"] = mst
-    if resolved_name:
-        extra_params["query"] = resolved_name
-
-    return call_law_search_target(
-        target=TAX_LAW_TARGETS["related_law"],
-        query=resolved_name,
-        search=None,
-        display=display,
-        page=page,
-        sort=None,
-        response_type=response_type,
-        extra_params=extra_params,
-    )
-
+    return lookup_runtime.related(sys.modules[__name__], resolve_tax_law_name(law_name),
+                                  law_id, mst, display, page, response_type, None)
 
 
 # =========================================================
@@ -6061,6 +5960,7 @@ def get_financials(
         "status": data.get("status"),
         "message": data.get("message"),
         "accounts": accounts,
+        "ambiguous_accounts": lookup_checks.account_collisions(accounts),
         "note": (
             "Financial statement API results may be limited for non-listed companies "
             "or companies not covered by the DART financial statement API."
