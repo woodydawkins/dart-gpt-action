@@ -2,7 +2,11 @@
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from circuit import Circuits
+from network_events import Events, enabled
 from datetime import datetime, timezone
 import hmac
 import logging
@@ -21,6 +25,25 @@ PROVIDERS = ("law", "law_dictionary", "dart", "krx", "fsc", "fsc_fin",
              "nts_business", "nts_asset", "bok", "reb")
 
 
+class Runtime:
+    def __init__(self):
+        self.events = Events()
+        self.circuits = Circuits(self.events)
+        render = enabled("RENDER") or bool(os.getenv("RENDER_INSTANCE_ID"))
+        self.phases = enabled("KCPA_TRACE_PHASES", render)
+        self.breaker = enabled("KCPA_CIRCUIT_BREAKER", True)
+        self.startup = enabled("KCPA_STARTUP_CHECKS", render)
+        self.checks = {"status": "pending" if self.startup else "disabled", "results": {}}
+
+    def snapshot(self):
+        return dict(phases=self.phases, breaker_enabled=self.breaker, startup=self.checks,
+                    circuits=self.circuits.snapshot(), **self.events.snapshot())
+
+
+direct = Runtime()
+probe_context = ContextVar("kcpa_startup_check", default=None)
+
+
 @dataclass
 class RequestWindow:
     started: float
@@ -28,6 +51,11 @@ class RequestWindow:
     attempts: int = 0
     last_retry_cause: str | None = None
     upstream_failed: bool = False
+    runtime: Runtime = field(default_factory=lambda: direct)
+    lookup: str = "internal"
+    request_id: str = field(default_factory=lambda: uuid4().hex)
+    probe: bool = False
+    blocked: int = 0
 
 
 # FastAPI copies context into its synchronous workers. Keep the counter on the
@@ -49,7 +77,7 @@ class Series:
         self._lock = Lock()
         self.kind, self.name = kind, name
         self.counts = dict(requests=0, attempts=0, retries=0, recovered=0, partial=0,
-                           successes=0, failures=0, rejected=0, consecutive_failures=0)
+                           successes=0, failures=0, rejected=0, consecutive_failures=0, blocked=0)
         self.latest = dict(last_at=None, last_http_status=None, last_ms=None,
                            last_failure_at=None, last_failure=None, last_retry_cause=None,
                            last_success_at=None)
@@ -73,6 +101,11 @@ class Series:
             return "stale"
         return self._status
 
+    def block(self):
+        # No upstream request took place. Keep its actual last result intact.
+        with self._lock:
+            self.counts["blocked"] += 1
+
     def record(self, start, code, *, failure=None, retries=0, retry_cause=None, lookup=None):
         # Application input errors / missing records are not service outages.
         rejected = code is not None and 400 <= code < 500 and (
@@ -92,6 +125,9 @@ class Series:
             elapsed = max(0, round((now - start) * 1000))
             self._total_ms += elapsed
             c = self.counts
+            if lookup is not None and lookup.blocked:
+                c["blocked"] += 1
+                failure = "circuit_open"
             c["requests"] += 1
             c["attempts"] += lookup.attempts if lookup is not None else 1 + retries
             c["retries"] += retries
@@ -143,8 +179,8 @@ providers = {p: Series("provider", p) for p in PROVIDERS}
 class LookupMiddleware:
     """Observe the inner REST dispatch for MCP exactly once, never the /mcp envelope."""
 
-    def __init__(self, app, routes):
-        self.app, self.routes = app, routes
+    def __init__(self, app, routes, runtime):
+        self.app, self.routes, self.runtime = app, routes, runtime
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -153,7 +189,11 @@ class LookupMiddleware:
         if metric is None and scope["path"] in ("/", "/mcp", "/health/upstreams"):
             return await self.app(scope, receive, send)
         start = monotonic()
-        lookup = RequestWindow(start)
+        sample = probe_context.get()
+        lookup = RequestWindow(start, runtime=self.runtime, probe=sample is not None,
+                               lookup=metric.name if metric else "internal")
+        if lookup.probe:
+            metric = None  # A startup check must not inflate business traffic.
         token = window.set(lookup)
         code = 500
 
@@ -171,6 +211,12 @@ class LookupMiddleware:
             with metric.active():
                 await self.app(scope, receive, observed_send)
         finally:
+            if sample is not None:
+                sample.update(request_id=lookup.request_id, attempts=lookup.attempts)
+                if lookup.blocked:
+                    sample["failure"] = "circuit_open"
+                elif lookup.upstream_failed:
+                    sample["failure"] = lookup.last_retry_cause or "upstream_error"
             window.reset(token)
             if metric is not None:
                 metric.record(start, code, lookup=lookup)
@@ -178,7 +224,11 @@ class LookupMiddleware:
 
 def install(app, specs):
     routes = {(s["method"], s["path"]): Series("lookup", s["name"]) for s in specs}
-    app.add_middleware(LookupMiddleware, routes=routes)
+    from startup_checks import install_lifespan
+
+    runtime = app.state.network = Runtime()
+    app.add_middleware(LookupMiddleware, routes=routes, runtime=runtime)
+    install_lifespan(app, runtime)
 
     @app.get("/health/upstreams", include_in_schema=False)
     async def health(request: Request):
@@ -198,4 +248,5 @@ def install(app, specs):
             "provider_counts": dict(Counter(x["status"] for x in by_source.values())),
             "lookup_counts": dict(Counter(x["status"] for x in by_tool.values())),
             "providers": by_source, "lookups": by_tool,
+            "network": runtime.snapshot(),
         }, headers=headers)

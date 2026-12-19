@@ -1,6 +1,7 @@
 fastapi
 uvicorn
 requests
+urllib3>=2,<3
 python-dotenv
 pandas
 mcp==1.30.0

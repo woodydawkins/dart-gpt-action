@@ -53,7 +53,7 @@ def _lookup(call, **kwargs):
     token = in_lookup.set(True)
     try:
         return call(**kwargs)
-    except Unavailable:
+    except (Unavailable, upstream.CircuitOpen):
         raise
     except (HTTPException, ValueError, TypeError, KeyError):
         # Upstream diagnostics and detail URLs may include OC or API keys.

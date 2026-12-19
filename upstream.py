@@ -7,6 +7,8 @@ from time import monotonic, sleep
 import requests
 
 import api_monitor
+from circuit import CircuitOpen
+import network_trace
 
 MAX_RETRIES = 2
 RETRY_WINDOW = 30.0
@@ -78,24 +80,67 @@ def post_business(url, *, timeout=30, **kwargs):
 
 
 def _request(provider, url, kwargs, timeout, *, history, post):
-    metric = api_monitor.providers[provider]
-    with metric.active():
-        return _send(metric, url, kwargs, timeout, history=history, post=post)
-
-
-def _send(metric, url, kwargs, timeout, *, history, post):
     start = monotonic()
     budget = api_monitor.window.get() or api_monitor.RequestWindow(start)
+    runtime = budget.runtime
+    metric = (api_monitor.Series("provider", provider) if budget.probe
+              else api_monitor.providers[provider])
+    permit = None
+    if runtime.breaker:
+        try:
+            permit = runtime.circuits.admit(provider, url)
+        except CircuitOpen:
+            metric.block()
+            budget.blocked += 1
+            budget.upstream_failed = True
+            raise
+    result = "aborted"
+    try:
+        with metric.active():
+            response, error, result = _send(metric, url, kwargs, timeout, start, budget,
+                                            permit, history=history, post=post)
+    finally:
+        if permit:
+            runtime.circuits.finish(permit, provider, result, budget.request_id)
+    if not budget.probe:
+        status = metric.snapshot()["status"]
+        if status == "down" and (result != "connect" or not runtime.breaker):
+            runtime.events.incident("provider", provider, True, request_id=budget.request_id)
+        elif result == "ok":
+            runtime.events.incident("provider", provider, False, request_id=budget.request_id)
+    if error is not None:
+        raise error
+    if post and 300 <= response.status_code < 400:
+        raise requests.HTTPError("Unexpected redirect", response=response)
+    return response
+
+
+def _outcome(code, failure, trace):
+    if code is not None:
+        return "ok" if 200 <= code < 300 else "response"
+    # A connection dropped while reading the body, a TLS error or a
+    # redirected failure must not be treated as an unreachable origin.
+    if (failure in ("connect_timeout", "connection_error")
+            and trace.get("phase") in (None, "dns", "tcp")
+            and not trace.get("received_http") and not trace.get("redirects")):
+        return "connect"
+    return "other"
+
+
+def _send(metric, url, kwargs, timeout, start, budget, permit, *, history, post):
     deadline = budget.started + RETRY_WINDOW
     retries = 0
     last_retry = None
-    send = requests.post if post else requests.get
+    runtime = budget.runtime
     while True:
-        cause = error = response = code = header = None
+        cause = error = response = code = header = label = None
         limit = timeout if history or post else _attempt_timeout(timeout, retries, deadline - monotonic())
         budget.attempts += 1
+        trace = {}
+        began = network_trace.monotonic()
         try:
-            response = send(url, timeout=limit, **kwargs)
+            response = network_trace.send("POST" if post else "GET", url, trace,
+                                          phases=runtime.phases, timeout=limit, **kwargs)
             code = response.status_code
             if code in TRANSIENT and not history and not post:
                 cause = f"http_{code}"
@@ -109,7 +154,20 @@ def _send(metric, url, kwargs, timeout, *, history, post):
             elif not post and label in ("connect_timeout", "read_timeout", "timeout", "connection_error"):
                 cause = label
 
-        if cause and budget.retries < MAX_RETRIES:
+        result = _outcome(code, label, trace)
+        if code is not None:
+            trace["phase"] = "complete"
+        runtime.events.record("attempt", request_id=budget.request_id, lookup=budget.lookup,
+                              provider=metric.name, destination=permit.target.label if permit else None,
+                              startup=budget.probe, trial=bool(permit and permit.probe),
+                              sequence=budget.attempts, attempt=retries + 1,
+                              duration_ms=network_trace.ms(began), http=code,
+                              failure=label or (f"http_{code}" if code and code >= 400 else None),
+                              **trace)
+
+        # A half-open connection test and each startup sample spend one attempt.
+        if (cause and not budget.probe and not (permit and permit.probe)
+                and budget.retries < MAX_RETRIES):
             wait = _delay(retries, header)
             if wait is not None and monotonic() + wait + 1 < deadline:
                 sleep(wait)
@@ -121,10 +179,7 @@ def _send(metric, url, kwargs, timeout, *, history, post):
                     budget.retries += 1
                     continue
 
-        metric.record(start, code, failure=reason(error) if error is not None else None,
-                      retries=retries, retry_cause=last_retry)
-        if error is not None:
-            raise error
-        if post and 300 <= code < 400:
-            raise requests.HTTPError("Unexpected redirect", response=response)
-        return response
+        if budget.probe and result != "ok":
+            budget.last_retry_cause = label or f"http_{code}"
+        metric.record(start, code, failure=label, retries=retries, retry_cause=last_retry)
+        return response, error, result

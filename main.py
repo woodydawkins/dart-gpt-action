@@ -10,7 +10,8 @@ import zipfile
 import requests
 import re
 import xml.etree.ElementTree as ET
-from functools import lru_cache
+from functools import lru_cache, wraps
+from threading import Lock
 from datetime import datetime, timedelta
 from fastapi import FastAPI, Query, HTTPException, Body
 from dotenv import load_dotenv
@@ -5664,6 +5665,21 @@ def add_company_metadata(company):
     return enriched
 
 
+def _single_download(fetch):
+    # Two simultaneous cache misses (user + startup) must not unzip DART twice.
+    lock = Lock()
+
+    @wraps(fetch)
+    def load():
+        with lock:
+            return fetch()
+
+    load.cache_clear = fetch.cache_clear
+    load.cache_info = fetch.cache_info
+    return load
+
+
+@_single_download
 @lru_cache(maxsize=1)
 def load_corp_codes():
     if not DART_API_KEY:
@@ -6382,6 +6398,7 @@ def krx_daily_price(
         )
 
     target_dates = date_range_yyyymmdd(start_date, end_date)
+    blocked = None
 
     all_results = []
     api_status = []
@@ -6411,6 +6428,8 @@ def krx_daily_price(
             try:
                 data = call_krx_api(api_url, params=params)
             except HTTPException as e:
+                if isinstance(e, upstream.CircuitOpen):
+                    blocked = e
                 api_status.append({
                     "market": market_name,
                     "date": target_date,
@@ -6453,6 +6472,10 @@ def krx_daily_price(
         # AUTO 모드에서는 처음으로 결과가 나온 시장만 사용
         if market_upper == "AUTO" and market_results:
             break
+
+    if blocked and not any(row["status"] == "ok" for row in api_status):
+        # No trading date was verified. Do not present a blocked range as zero rows.
+        raise blocked
 
     all_results = sorted(
         all_results,
